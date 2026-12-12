@@ -1741,6 +1741,8 @@ async function excluirBanco(id) {
   appData.lancamentos = appData.lancamentos.filter(
     (lancamento) => Number(lancamento.bancoId) !== Number(id),
   )
+  // Gastos dessa conta que saíram de uma reserva devolveram o valor a ela.
+  await carregarReservas()
 
   if (appData.bancos.length === 0) {
     await criarBancoInicial()
@@ -2425,10 +2427,17 @@ async function deletarLancamento(id) {
     }
 
     const excluidos = new Set((resultado.ids || [id]).map(Number))
+    const voltouParaReserva = appData.lancamentos.some(
+      (lancamento) => excluidos.has(Number(lancamento.id)) && lancamento.reservaId,
+    )
     appData.lancamentos = appData.lancamentos.filter(
       (lancamento) => !excluidos.has(Number(lancamento.id)),
     )
     atualizarTudo()
+    if (voltouParaReserva) {
+      showPopup('O valor voltou para a reserva.', 2400)
+      await carregarReservas()
+    }
   } catch (erro) {
     console.error('Erro ao excluir lançamento:', erro)
     showPopup('Erro de conexão ao excluir o lançamento.', 3000)
@@ -2479,6 +2488,61 @@ function preencherContasDaTransferencia() {
   }
 }
 
+// Reservas que valem no mês e ainda têm saldo, para o gasto sair de uma delas.
+function reservasParaGasto() {
+  return obterReservasAtivasNoMes().filter((reserva) => Number(reserva.valor) > 0)
+}
+
+function atualizarCampoReserva() {
+  const reservasComSaldo = reservasParaGasto()
+  const podeUsar = tipoSelecionado === 'despesa' && reservasComSaldo.length > 0
+  const toggle = document.getElementById('from-reserve-toggle')
+  const select = document.getElementById('from-reserve-select')
+  if (!toggle || !select) return
+
+  if (!podeUsar) toggle.checked = false
+  mostrarCampo('from-reserve-field', podeUsar)
+  mostrarCampo('from-reserve-select-field', podeUsar && toggle.checked)
+  if (!podeUsar) return
+
+  const anterior = select.value
+  select.innerHTML = reservasComSaldo
+    .map(
+      (reserva) =>
+        `<option value="${Number(reserva.id)}">${escaparHtml(reserva.nome)} · ${moedaBRL.format(Number(reserva.valor))}</option>`,
+    )
+    .join('')
+  if (reservasComSaldo.some((reserva) => String(reserva.id) === anterior)) {
+    select.value = anterior
+  }
+  atualizarPreviaReserva()
+}
+
+function atualizarPreviaReserva() {
+  const previa = document.getElementById('from-reserve-preview')
+  if (!previa) return
+  const reserva = appData.reservas.find(
+    (item) => String(item.id) === document.getElementById('from-reserve-select')?.value,
+  )
+  const valor = Number(document.getElementById('valueInput').value)
+  if (!reserva) {
+    previa.textContent = ''
+  } else if (!(valor > 0)) {
+    previa.textContent = 'O valor do gasto sai desta reserva.'
+  } else if (valor > Number(reserva.valor)) {
+    previa.textContent = `A reserva só tem ${moedaBRL.format(Number(reserva.valor))}.`
+  } else {
+    previa.textContent = `Sai ${moedaBRL.format(valor)} da reserva · fica ${moedaBRL.format(Number(reserva.valor) - valor)}`
+  }
+}
+
+function obterReservaDoFormulario() {
+  if (tipoSelecionado !== 'despesa') return null
+  if (!document.getElementById('from-reserve-toggle')?.checked) return null
+  const id = Number(document.getElementById('from-reserve-select')?.value)
+  return id > 0 ? id : null
+}
+
 function atualizarPreviaDivisao() {
   const previa = document.getElementById('split-preview')
   if (!previa) return
@@ -2512,6 +2576,7 @@ function atualizarFormularioLancamento() {
   mostrarCampo('btn-nova-categoria', !transferindo)
   mostrarCampo('payment-field', !transferindo)
   mostrarCampo('split-field', podeDividir)
+  atualizarCampoReserva()
   mostrarCampo(
     'split-value-field',
     podeDividir && document.getElementById('split-toggle')?.checked,
@@ -2577,7 +2642,7 @@ btnRecebimento?.addEventListener('click', () =>
 btnTransferencia?.addEventListener('click', () =>
   selecionarTipoLancamento('transferencia'),
 )
-;['category-select', 'split-toggle', 'transfer-from'].forEach((id) => {
+;['category-select', 'split-toggle', 'transfer-from', 'from-reserve-toggle'].forEach((id) => {
   document
     .getElementById(id)
     ?.addEventListener('change', atualizarFormularioLancamento)
@@ -2587,6 +2652,8 @@ btnTransferencia?.addEventListener('click', () =>
     .getElementById(id)
     ?.addEventListener('input', atualizarPreviaDivisao)
 })
+document.getElementById('valueInput')?.addEventListener('input', atualizarPreviaReserva)
+document.getElementById('from-reserve-select')?.addEventListener('change', atualizarPreviaReserva)
 
 function lerDataDoFormulario() {
   const inputData = document.getElementById('dateInput').value
@@ -2600,6 +2667,9 @@ function limparFormularioLancamento() {
   document.getElementById('payment-select').selectedIndex = 0
   document.getElementById('split-toggle').checked = false
   document.getElementById('split-value').value = ''
+  document.getElementById('from-reserve-toggle').checked = false
+  const contarNaFatura = document.getElementById('card-reserve-toggle')
+  if (contarNaFatura) contarNaFatura.checked = true
   selecionarTipoLancamento('despesa')
 }
 
@@ -2627,6 +2697,7 @@ async function enviarLancamentos(rota, corpo) {
   abrirOuFecharPopup('popup-modal', 'fechar')
   limparFormularioLancamento()
   showPopup(resultado.mensagem)
+  if (corpo.reservaId) await carregarReservas()
 }
 
 async function salvarTransferencia() {
@@ -2670,6 +2741,20 @@ async function salvarLancamento() {
       typeof obterCartaoDoFormulario === 'function'
         ? obterCartaoDoFormulario(tipoSelecionado)
         : null,
+  }
+
+  const reservaId = obterReservaDoFormulario()
+  if (reservaId) {
+    const reserva = appData.reservas.find((item) => Number(item.id) === reservaId)
+    if (reserva && novoLancamento.valor > Number(reserva.valor)) {
+      showPopup(`A reserva ${reserva.nome} só tem ${moedaBRL.format(Number(reserva.valor))}.`, 3000)
+      return
+    }
+    novoLancamento.reservaId = reservaId
+  }
+
+  if (typeof obterForaReservaFatura === 'function' && obterForaReservaFatura()) {
+    novoLancamento.foraReservaFatura = true
   }
 
   if (!(novoLancamento.valor > 0)) {

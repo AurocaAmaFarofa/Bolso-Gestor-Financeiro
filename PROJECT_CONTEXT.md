@@ -111,7 +111,12 @@ uma sessão de administrador.
   inicial e cor podem ser editados (`PATCH /bancos/:id`). A exclusão de uma conta
   bancária também tenta remover seus lançamentos.
 - **Reservas:** valores reservados com operações para adicionar ou retirar
-  saldo; uma retirada não pode exceder o valor disponível na reserva.
+  saldo; uma retirada não pode exceder o valor disponível na reserva. Um gasto
+  pode ser pago "com dinheiro de uma reserva" (`reservaId` em
+  `POST /lancamentos`): o valor total do gasto sai da reserva na mesma
+  transação, e volta para ela quando o lançamento sai do banco (exclusão do
+  lançamento ou do grupo dele, do cartão ou da conta), via
+  `devolverParaReservas` em `lib/lancamentos.js`.
 - **Gastos fixos:** despesas acompanhadas com status `pendente` ou `pago`.
 - **Cartões de crédito:** cada cartão tem conta pagadora, dia de fechamento,
   dia de vencimento (fixos todo mês), limite opcional e a opção de reservar a
@@ -122,6 +127,9 @@ uma sessão de administrador.
   duas vezes. As faturas (qual compra cai em qual mês, total, pago, status
   aberta/fechada/paga/atrasada) são calculadas em `public/cartoes-ui.js`. Com a
   reserva ligada, o que falta pagar aparece em Reservas e sai do saldo livre.
+  Uma compra pode ficar fora dessa reserva (`fora_reserva_fatura`, alterável
+  em `PATCH /lancamentos/:id/reserva-fatura`): continua no total da fatura,
+  mas a reserva segura só `compras que contam − já pago`.
   Gastos no débito com cartão saem da conta na hora.
 - **Investimentos:** caixinhas pós-fixadas atreladas ao CDI (ex.: CDB 101,5% do
   CDI). O usuário registra aportes, resgates e, opcionalmente, conferências do

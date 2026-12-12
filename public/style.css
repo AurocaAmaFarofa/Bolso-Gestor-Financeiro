@@ -2240,6 +2240,10 @@ input::-webkit-calendar-picker-indicator {
   cursor: pointer;
 }
 
+#from-reserve-field[hidden],
+#from-reserve-select-field[hidden],
+#card-reserve-field[hidden],
+#card-reserve-hint[hidden],
 #reserve-goal-field[hidden],
 #reserve-expiration-preview[hidden] {
   display: none;

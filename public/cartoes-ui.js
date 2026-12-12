@@ -108,6 +108,10 @@
     return Number.isNaN(data.getTime()) ? null : paraIso(data)
   }
 
+  function foraDaReserva(compra) {
+    return Number(compra.fora_reserva_fatura) === 1
+  }
+
   function comprasDoCartao(cartaoId) {
     return appData.lancamentos.filter(
       (item) =>
@@ -127,7 +131,15 @@
 
     function obter(chave) {
       if (!faturas.has(chave)) {
-        faturas.set(chave, { chave, ...datasDaFatura(chave, cartao), compras: [], pagamentos: [], total: 0, pago: 0 })
+        faturas.set(chave, {
+          chave,
+          ...datasDaFatura(chave, cartao),
+          compras: [],
+          pagamentos: [],
+          total: 0,
+          totalReservavel: 0,
+          pago: 0,
+        })
       }
       return faturas.get(chave)
     }
@@ -138,6 +150,7 @@
       const fatura = obter(chaveDaCompra(data, cartao))
       fatura.compras.push({ ...compra, dataIso: data })
       fatura.total += Number(compra.valor) || 0
+      if (!foraDaReserva(compra)) fatura.totalReservavel += Number(compra.valor) || 0
     })
 
     appData.faturaPagamentos
@@ -157,6 +170,8 @@
         const total = Math.round(fatura.total * 100) / 100
         const pago = Math.round(fatura.pago * 100) / 100
         const pendente = Math.max(0, Math.round((total - pago) * 100) / 100)
+        // A reserva segura só as compras que você vai pagar; o que já foi pago abate dela.
+        const reservar = Math.max(0, Math.round((fatura.totalReservavel - pago) * 100) / 100)
         let status
         if (total > 0 && pendente === 0) status = 'paga'
         else if (total === 0) status = hoje >= fatura.fechamento ? 'sem-gastos' : 'aberta'
@@ -165,7 +180,7 @@
         else status = 'aberta'
 
         fatura.compras.sort((a, b) => (a.dataIso < b.dataIso ? 1 : a.dataIso > b.dataIso ? -1 : b.id - a.id))
-        return { ...fatura, total, pago, pendente, status, parcial: pago > 0 && pendente > 0 }
+        return { ...fatura, total, pago, pendente, reservar, status, parcial: pago > 0 && pendente > 0 }
       })
       .sort((a, b) => (a.chave < b.chave ? -1 : 1))
   }
@@ -207,13 +222,16 @@
       .filter((cartao) => cartao.reservar_fatura)
       .forEach((cartao) => {
         calcularFaturas(cartao, mesAtivo)
-          .filter((fatura) => fatura.pendente > 0)
+          .filter((fatura) => fatura.reservar > 0)
           .forEach((fatura) => {
+            const fora = Math.round((fatura.pendente - fatura.reservar) * 100) / 100
             reservas.push({
               cartaoId: cartao.id,
               titulo: `Fatura ${cartao.nome}`,
-              descricao: `Vence ${dataBr(fatura.vencimento)} · reservado até você pagar`,
-              valor: fatura.pendente,
+              descricao: `Vence ${dataBr(fatura.vencimento)} · reservado até você pagar${
+                fora > 0 ? ` · ${brl(fora)} fora da reserva` : ''
+              }`,
+              valor: fatura.reservar,
             })
           })
       })
@@ -230,17 +248,48 @@
   const dicaCartao = $('#card-select-hint')
   const selectForma = $('#payment-select')
   const inputData = $('#dateInput')
+  const campoReservaFatura = $('#card-reserve-field')
+  const toggleReservaFatura = $('#card-reserve-toggle')
+  const dicaReservaFatura = $('#card-reserve-hint')
+
+  // "Contar na reserva da fatura" só aparece no crédito, com um cartão que reserva a fatura.
+  function atualizarCampoReservaFatura() {
+    if (!campoReservaFatura) return
+    const cartao = appData.cartoes.find((item) => String(item.id) === selectCartao.value)
+    const mostrar = !campoCartao.hidden && selectForma.value === 'credito' && Boolean(cartao?.reservar_fatura)
+    campoReservaFatura.hidden = !mostrar
+    dicaReservaFatura.hidden = !mostrar
+    if (!mostrar) toggleReservaFatura.checked = true
+  }
+
+  window.obterForaReservaFatura = function obterForaReservaFatura() {
+    return Boolean(campoReservaFatura && !campoReservaFatura.hidden && !toggleReservaFatura.checked)
+  }
 
   function atualizarCampoCartao() {
+    preencherCampoCartao()
+    atualizarCampoReservaFatura()
+  }
+
+  // Forma de pagamento da última vez que a lista foi montada: ao trocar de
+  // forma, a lista recomeça na opção padrão (no crédito, o primeiro cartão).
+  let formaDaLista = null
+
+  function preencherCampoCartao() {
     if (!campoCartao || !selectCartao || !selectForma) return
     const forma = selectForma.value
     const ehGasto = typeof tipoSelecionado === 'undefined' || tipoSelecionado === 'despesa'
     const mostrar = ehGasto && ['credito', 'debito'].includes(forma) && appData.cartoes.length > 0
 
     campoCartao.hidden = !mostrar
-    if (!mostrar) return
+    if (!mostrar) {
+      formaDaLista = null
+      return
+    }
 
-    const anterior = selectCartao.value
+    // Um cartão escolhido continua escolhido; "sem cartão" só se mantém na mesma forma.
+    const anterior = selectCartao.value !== '' || forma === formaDaLista ? selectCartao.value : null
+    formaDaLista = forma
     const opcoes = appData.cartoes.map((cartao) => `<option value="${cartao.id}">${esc(cartao.nome)}</option>`).join('')
     selectCartao.innerHTML =
       forma === 'credito'
@@ -441,6 +490,11 @@
         <div class="inv-resumo-item"><dt>Já pago</dt><dd>${brl(fatura.pago)}</dd></div>
         <div class="inv-resumo-item ${fatura.pendente > 0 ? 'inv-negativo' : ''}"><dt>Falta pagar</dt><dd>${brl(fatura.pendente)}</dd></div>
       </dl>
+      ${
+        cartao.reservar_fatura && fatura.pendente > fatura.reservar
+          ? `<p class="inv-dica">Na reserva: ${brl(fatura.reservar)} · ${brl(fatura.pendente - fatura.reservar)} de compras fora da reserva.</p>`
+          : ''
+      }
 
       <section class="inv-bloco">
         <h3>Compras (${fatura.compras.length})</h3>
@@ -449,12 +503,21 @@
             ? '<p class="inv-dica">Nenhuma compra nesta fatura.</p>'
             : `<ul class="inv-lista">${fatura.compras
                 .map(
-                  (compra) => `<li>
+                  (compra) => `<li class="${foraDaReserva(compra) ? 'fatura-compra--fora' : ''}">
                     <span class="inv-lista-texto">
                       <strong>${esc(compra.descricao || 'Sem descrição')}</strong>
-                      <small>${dataBr(compra.dataIso)} · ${esc(compra.categoria || 'Sem categoria')}</small>
+                      <small>${dataBr(compra.dataIso)} · ${esc(compra.categoria || 'Sem categoria')}${
+                        foraDaReserva(compra) ? ' · fora da reserva' : ''
+                      }</small>
                     </span>
                     <strong>${brl(compra.valor)}</strong>
+                    ${
+                      cartao.reservar_fatura
+                        ? `<button type="button" class="fatura-compra-reserva" data-compra-reserva="${compra.id}" aria-pressed="${!foraDaReserva(compra)}" title="${
+                            foraDaReserva(compra) ? 'Voltar a contar na reserva da fatura' : 'Tirar da reserva da fatura (outra pessoa paga)'
+                          }">${foraDaReserva(compra) ? 'Fora da reserva' : 'Na reserva'}</button>`
+                        : ''
+                    }
                   </li>`,
                 )
                 .join('')}</ul>`
@@ -671,6 +734,7 @@
       fecharDialogo($('#card-dialog-detalhe'))
       showPopup('Cartão excluído.')
       if (typeof carregarLancamento === 'function') await carregarLancamento()
+      if (typeof carregarReservas === 'function') await carregarReservas()
       await carregarCartoes()
     } catch (erro) {
       showPopup(erro.message, 3500)
@@ -686,6 +750,24 @@
       await api(`/cartoes/${pagamento.cartaoId}/pagamentos/${pagamento.id}`, { method: 'DELETE' })
       showPopup('Pagamento excluído.')
       await carregarCartoes()
+    } catch (erro) {
+      showPopup(erro.message, 3500)
+    }
+  }
+
+  async function alternarReservaDaCompra(id) {
+    const compra = appData.lancamentos.find((item) => Number(item.id) === Number(id))
+    if (!compra) return
+    const fora = !foraDaReserva(compra)
+    try {
+      const resultado = await api(`/lancamentos/${compra.id}/reserva-fatura`, {
+        method: 'PATCH',
+        corpo: { foraReservaFatura: fora },
+      })
+      compra.fora_reserva_fatura = fora ? 1 : 0
+      showPopup(resultado.mensagem)
+      atualizarTudo()
+      renderizarDetalhe()
     } catch (erro) {
       showPopup(erro.message, 3500)
     }
@@ -715,7 +797,7 @@
 
   document.addEventListener('click', (evento) => {
     const alvo = evento.target.closest(
-      '[data-cartao-abrir],[data-cartao-pagar],[data-cartao-editar],[data-cartao-excluir],[data-cartao-lancar],[data-fatura-aba],[data-pagamento-excluir]',
+      '[data-cartao-abrir],[data-cartao-pagar],[data-cartao-editar],[data-cartao-excluir],[data-cartao-lancar],[data-fatura-aba],[data-pagamento-excluir],[data-compra-reserva]',
     )
     if (!alvo) return
     const d = alvo.dataset
@@ -726,6 +808,7 @@
     else if (d.cartaoExcluir) excluirCartao(d.cartaoExcluir)
     else if (d.cartaoLancar) lancarCompra(d.cartaoLancar)
     else if (d.pagamentoExcluir) excluirPagamento(d.pagamentoExcluir)
+    else if (d.compraReserva) alternarReservaDaCompra(d.compraReserva)
     else if (d.faturaAba) {
       faturaSelecionada = d.faturaAba
       renderizarDetalhe()

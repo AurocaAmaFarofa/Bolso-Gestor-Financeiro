@@ -64,6 +64,7 @@ const {
   lerDescricao,
   emTransacao,
   inserirLancamento,
+  devolverParaReservas,
 } = require('./lib/lancamentos')
 
 app.use(cors(corsOptions))
@@ -160,7 +161,8 @@ const exigirLogin = authMiddleware
 app.get('/lancamentos', exigirLogin, async (req, res) => {
   const sql = `
     SELECT l.id, l.tipo, l.valor, l.descricao, l.forma, l.data, l.mesAno, l.bancoId,
-           l.categoria_id, l.cartaoId, l.grupoId, c.nome AS categoria
+           l.categoria_id, l.cartaoId, l.grupoId, l.reservaId, l.fora_reserva_fatura,
+           c.nome AS categoria
     FROM lancamentos l
     JOIN categorias_gasto c ON c.id = l.categoria_id
     WHERE l.usuarioId = ?
@@ -729,6 +731,8 @@ app.post('/lancamentos', exigirLogin, async (req, res) => {
   let bancoId = lerId(corpo.bancoId)
   let cartaoId = null
   let valorRepasse = null
+  let reservaId = null
+  const foraReservaFatura = corpo.foraReservaFatura === true
 
   if (!TIPOS.includes(tipo)) return res.status(400).json({ erro: 'Tipo inválido.' })
   if (valor === null) return res.status(400).json({ erro: 'Informe um valor maior que zero.' })
@@ -756,6 +760,19 @@ app.post('/lancamentos', exigirLogin, async (req, res) => {
     if (tipo !== 'despesa' || !['credito', 'debito'].includes(forma)) {
       return res.status(400).json({ erro: 'Cartão só vale para gastos no crédito ou débito.' })
     }
+  }
+
+  // O valor do gasto sai também de uma reserva (a reserva é só uma separação do saldo).
+  if (informado('reservaId')) {
+    reservaId = lerId(corpo.reservaId)
+    if (!reservaId) return res.status(400).json({ erro: 'Reserva inválida.' })
+    if (tipo !== 'despesa') {
+      return res.status(400).json({ erro: 'Só um gasto pode sair de uma reserva.' })
+    }
+  }
+
+  if (foraReservaFatura && !(cartaoId && forma === 'credito')) {
+    return res.status(400).json({ erro: 'Só compras no crédito com cartão ficam fora da reserva da fatura.' })
   }
 
   try {
@@ -786,7 +803,7 @@ app.post('/lancamentos', exigirLogin, async (req, res) => {
     if (categorias.length === 0) return res.status(400).json({ erro: 'Categoria inválida.' })
 
     const categoria = categorias[0]
-    const comum = { tipo, forma, data, bancoId, cartaoId }
+    const comum = { tipo, forma, data, bancoId, cartaoId, foraReservaFatura, reservaId }
     let partes = [{ ...comum, valor, categoria, descricao }]
 
     if (valorRepasse !== null) {
@@ -816,6 +833,17 @@ app.post('/lancamentos', exigirLogin, async (req, res) => {
     }
 
     const lancamentos = await emTransacao(async (conexao) => {
+      if (reservaId) {
+        // Sai o valor total do gasto, que é o que sai da conta.
+        const [atualizada] = await conexao.query(
+          'UPDATE reservas SET valor = valor - ? WHERE id = ? AND usuarioId = ? AND valor >= ?',
+          [valor, reservaId, req.usuarioId, valor],
+        )
+        if (atualizada.affectedRows === 0) {
+          throw Object.assign(new Error('reserva'), { status: 422 })
+        }
+      }
+
       const criados = []
       for (const parte of partes) {
         criados.push(await inserirLancamento(conexao, req.usuarioId, parte))
@@ -829,6 +857,9 @@ app.post('/lancamentos', exigirLogin, async (req, res) => {
       lancamentos,
     })
   } catch (erro) {
+    if (erro.status === 422) {
+      return res.status(422).json({ erro: 'Saldo insuficiente na reserva ou reserva não encontrada.' })
+    }
     console.log('erro no lançamento', erro)
     return res.status(500).json({ erro: 'erro ao inserir lançamento' })
   }
@@ -845,19 +876,23 @@ app.delete('/lancamentos/:id', exigirLogin, async (req, res) => {
 
     const ids = await emTransacao(async (conexao) => {
       const [encontrados] = await conexao.query(
-        'SELECT id, grupoId FROM lancamentos WHERE id = ? AND usuarioId = ? FOR UPDATE',
+        'SELECT id, grupoId, valor, reservaId FROM lancamentos WHERE id = ? AND usuarioId = ? FOR UPDATE',
         [id, req.usuarioId],
       )
       if (encontrados.length === 0) return []
 
-      let excluir = [encontrados[0].id]
+      let linhas = encontrados
       if (encontrados[0].grupoId) {
         const [grupo] = await conexao.query(
-          'SELECT id FROM lancamentos WHERE grupoId = ? AND usuarioId = ? FOR UPDATE',
+          'SELECT id, valor, reservaId FROM lancamentos WHERE grupoId = ? AND usuarioId = ? FOR UPDATE',
           [encontrados[0].grupoId, req.usuarioId],
         )
-        excluir = grupo.map((lancamento) => lancamento.id)
+        linhas = grupo
       }
+      const excluir = linhas.map((lancamento) => lancamento.id)
+
+      // O que saiu de uma reserva volta para ela.
+      await devolverParaReservas(conexao, req.usuarioId, linhas)
 
       await conexao.query('DELETE FROM lancamentos WHERE id IN (?) AND usuarioId = ?', [
         excluir,
@@ -877,12 +912,41 @@ app.delete('/lancamentos/:id', exigirLogin, async (req, res) => {
   }
 })
 
+// Liga/desliga se uma compra no crédito conta na reserva da fatura do cartão.
+app.patch('/lancamentos/:id/reserva-fatura', exigirLogin, async (req, res) => {
+  const id = lerId(req.params.id)
+  const fora = req.body?.foraReservaFatura
+  if (!id) return res.status(400).json({ erro: 'ID inválido.' })
+  if (typeof fora !== 'boolean') return res.status(400).json({ erro: 'Valor inválido.' })
+
+  try {
+    await garantirEsquemaLancamentos()
+    const [resultado] = await pool.query(
+      `UPDATE lancamentos SET fora_reserva_fatura = ?
+       WHERE id = ? AND usuarioId = ? AND forma = 'credito' AND cartaoId IS NOT NULL`,
+      [fora ? 1 : 0, id, req.usuarioId],
+    )
+    if (resultado.affectedRows === 0) {
+      return res.status(404).json({ erro: 'Compra no crédito não encontrada.' })
+    }
+    res.json({ mensagem: fora ? 'Compra fora da reserva da fatura.' : 'Compra volta a contar na reserva da fatura.', id })
+  } catch (erro) {
+    console.log('Erro ao atualizar compra:', erro)
+    res.status(500).json({ erro: 'Erro ao atualizar a compra.' })
+  }
+})
+
 app.use((err, req, res, next) => {
   if (err.message === 'Não permitido por CORS') {
     return res.status(403).json({
       erro: 'Acesso CORS não permitido',
       origin: req.get('origin'),
     })
+  }
+
+  // Corpo que não é JSON válido é erro de quem enviou, não do servidor.
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ erro: 'Dados enviados em formato inválido.' })
   }
 
   res.status(500).json({
@@ -1244,6 +1308,11 @@ app.delete('/bancos/:id', exigirLogin, async (req, res) => {
          WHERE removido.bancoId = ? AND removido.usuarioId = ? AND restante.bancoId <> ?`,
         [String(id), req.usuarioId, String(id)],
       )
+      const [apagados] = await conexao.query(
+        'SELECT valor, reservaId FROM lancamentos WHERE bancoId = ? AND usuarioId = ? FOR UPDATE',
+        [String(id), req.usuarioId],
+      )
+      await devolverParaReservas(conexao, req.usuarioId, apagados)
       await conexao.query('DELETE FROM lancamentos WHERE bancoId = ? AND usuarioId = ?', [String(id), req.usuarioId])
       await conexao.query('DELETE FROM cartoes WHERE bancoId = ? AND usuarioId = ?', [id, req.usuarioId])
       await conexao.query('DELETE FROM fatura_pagamentos WHERE bancoId = ? AND usuarioId = ?', [id, req.usuarioId])

@@ -388,6 +388,18 @@
             </label>
           </div>
 
+          <div class="popup-container" id="from-reserve-field" hidden>
+            <label class="reserve-goal-toggle">
+              <input type="checkbox" id="from-reserve-toggle" />
+              <span>Pagar com dinheiro de uma reserva</span>
+            </label>
+            <label class="popup-container" id="from-reserve-select-field" hidden>
+              <span class="span-popup">De qual reserva?</span>
+              <select id="from-reserve-select"></select>
+              <small class="split-preview" id="from-reserve-preview" aria-live="polite"></small>
+            </label>
+          </div>
+
           <label class="popup-container">
             <span class="span-popup">Descrição</span>
             <input
@@ -414,6 +426,14 @@
             <select id="card-select"></select>
             <small class="card-select-dica" id="card-select-hint"></small>
           </label>
+
+          <label class="reserve-goal-toggle" id="card-reserve-field" hidden>
+            <input type="checkbox" id="card-reserve-toggle" checked />
+            <span>Contar na reserva da fatura</span>
+          </label>
+          <small class="card-select-dica" id="card-reserve-hint" hidden>
+            Desmarque se outra pessoa vai pagar essa compra. Ela continua na fatura, mas não segura dinheiro na reserva.
+          </small>
 
           <label class="popup-container">
             <span class="span-popup">Data</span>

@@ -14,6 +14,7 @@ const router = express.Router()
 const pool = require('../db/connections')
 const exigirLogin = require('../middleware/auth')
 const { garantirEsquemaCartoes } = require('../lib/esquemaCartoes')
+const { garantirEsquemaLancamentos, devolverParaReservas } = require('../lib/lancamentos')
 
 router.use(exigirLogin, async (req, res, next) => {
   try {
@@ -197,6 +198,13 @@ router.delete('/:id', async (req, res) => {
   const id = idValido(req.params.id)
   if (!id) return res.status(400).json({ erro: 'ID inválido.' })
 
+  try {
+    await garantirEsquemaLancamentos()
+  } catch (erro) {
+    console.log('Erro ao preparar exclusão do cartão:', erro)
+    return res.status(500).json({ erro: 'Erro ao excluir cartão.' })
+  }
+
   const conexao = await pool.getConnection()
   try {
     await conexao.beginTransaction()
@@ -208,6 +216,11 @@ router.delete('/:id', async (req, res) => {
 
     // Sem o cartão, as compras no crédito não teriam fatura: são removidas junto.
     // Gastos no débito continuam na conta, só perdem o vínculo com o cartão.
+    const [apagadas] = await conexao.query(
+      `SELECT valor, reservaId FROM lancamentos WHERE cartaoId = ? AND usuarioId = ? AND forma = 'credito' FOR UPDATE`,
+      [id, req.usuarioId],
+    )
+    await devolverParaReservas(conexao, req.usuarioId, apagadas)
     const [compras] = await conexao.query(
       `DELETE FROM lancamentos WHERE cartaoId = ? AND usuarioId = ? AND forma = 'credito'`,
       [id, req.usuarioId],
