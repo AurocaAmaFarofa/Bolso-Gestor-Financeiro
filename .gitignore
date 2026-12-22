@@ -1,2 +1,6 @@
 node_modules/
 .env
+
+# Dados pessoais da recuperação (não versionar)
+db/recuperacao/02_convite.sql
+db/recuperacao/03_dados.sql
