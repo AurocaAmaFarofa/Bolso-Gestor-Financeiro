@@ -11,9 +11,15 @@ const connection = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0,
+  // SSL obrigatório no TiDB Cloud. Se DB_SSL_CA apontar para um arquivo
+  // existente, usa esse CA (Aiven); senão usa os CAs do sistema (TiDB).
   ...(process.env.DB_SSL === 'true' && {
     ssl: {
-      ca: fs.readFileSync(process.env.DB_SSL_CA || '/etc/secrets/aiven-ca.pem'),
+      ...(process.env.DB_SSL_CA &&
+        fs.existsSync(process.env.DB_SSL_CA) && {
+          ca: fs.readFileSync(process.env.DB_SSL_CA),
+        }),
+      minVersion: 'TLSv1.2',
       rejectUnauthorized: true,
     },
   }),
