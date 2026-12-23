@@ -1641,6 +1641,11 @@ input::-webkit-calendar-picker-indicator {
   text-align: right;
 }
 
+.transaction-actions {
+  white-space: nowrap;
+}
+
+.transaction-actions .btn-edit,
 .transaction-actions .btn-delete {
   min-height: var(--tap);
   padding: 0 var(--space-3);

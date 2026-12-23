@@ -55,14 +55,14 @@ const {
   garantirCategoria,
 } = require('./lib/categorias')
 const {
-  TIPOS,
-  FORMAS,
   garantirEsquemaLancamentos,
   lerId,
-  lerValor,
-  lerData,
-  lerDescricao,
   emTransacao,
+  lerFormularioLancamento,
+  montarPartes,
+  tirarDaReserva,
+  idsDeInvestimento,
+  editarLancamento,
   inserirLancamento,
   devolverParaReservas,
 } = require('./lib/lancamentos')
@@ -171,10 +171,13 @@ app.get('/lancamentos', exigirLogin, async (req, res) => {
   try {
     await garantirEsquemaLancamentos()
     const [resultados] = await pool.query(sql, [req.usuarioId])
+    const investimentos = await idsDeInvestimento(pool, req.usuarioId)
     res.json(
       resultados.map((lancamento) => ({
         ...lancamento,
         ehTransferencia: ehTransferencia(lancamento.categoria),
+        // Vem de um aporte ou resgate: a tela não oferece a edição.
+        deInvestimento: investimentos.has(lancamento.id),
       })),
     )
   } catch (erro) {
@@ -719,130 +722,24 @@ app.get('/lancamentos/relatorio-despesas', exigirLogin, async (req, res) => {
   }
 })
 
+// Erros de uso têm status e mensagem própria; o resto é falha do servidor.
+function responderErroDeLancamento(res, erro, mensagem) {
+  if (erro.status) return res.status(erro.status).json({ erro: erro.message })
+  console.log(mensagem, erro)
+  return res.status(500).json({ erro: mensagem })
+}
+
 app.post('/lancamentos', exigirLogin, async (req, res) => {
-  const corpo = req.body || {}
-  const { tipo, forma } = corpo
-  const valor = lerValor(corpo.valor)
-  const data = lerData(corpo.data)
-  const descricao = lerDescricao(corpo.descricao)
-  const categoriaId = lerId(corpo.categoriaId)
-  const informado = (campo) =>
-    corpo[campo] !== undefined && corpo[campo] !== null && corpo[campo] !== ''
-  let bancoId = lerId(corpo.bancoId)
-  let cartaoId = null
-  let valorRepasse = null
-  let reservaId = null
-  const foraReservaFatura = corpo.foraReservaFatura === true
-
-  if (!TIPOS.includes(tipo)) return res.status(400).json({ erro: 'Tipo inválido.' })
-  if (valor === null) return res.status(400).json({ erro: 'Informe um valor maior que zero.' })
-  if (data === null) return res.status(400).json({ erro: 'Data inválida.' })
-  if (!FORMAS.includes(forma)) return res.status(400).json({ erro: 'Forma de pagamento inválida.' })
-  if (descricao === null) return res.status(400).json({ erro: 'Descrição muito longa.' })
-  if (!categoriaId) return res.status(400).json({ erro: 'Categoria inválida.' })
-
-  // Parte de um gasto que é de outra pessoa: vira um repasse à parte.
-  if (informado('valorRepasse')) {
-    valorRepasse = lerValor(corpo.valorRepasse)
-    if (tipo !== 'despesa') {
-      return res.status(400).json({ erro: 'Só um gasto pode ser dividido com outra pessoa.' })
-    }
-    if (valorRepasse === null || valorRepasse >= valor) {
-      return res.status(400).json({
-        erro: 'A parte da outra pessoa precisa ser menor que o total. Se o valor todo for dela, use a categoria Transferência.',
-      })
-    }
-  }
-
-  if (informado('cartaoId')) {
-    cartaoId = lerId(corpo.cartaoId)
-    if (!cartaoId) return res.status(400).json({ erro: 'Cartão inválido.' })
-    if (tipo !== 'despesa' || !['credito', 'debito'].includes(forma)) {
-      return res.status(400).json({ erro: 'Cartão só vale para gastos no crédito ou débito.' })
-    }
-  }
-
-  // O valor do gasto sai também de uma reserva (a reserva é só uma separação do saldo).
-  if (informado('reservaId')) {
-    reservaId = lerId(corpo.reservaId)
-    if (!reservaId) return res.status(400).json({ erro: 'Reserva inválida.' })
-    if (tipo !== 'despesa') {
-      return res.status(400).json({ erro: 'Só um gasto pode sair de uma reserva.' })
-    }
-  }
-
-  if (foraReservaFatura && !(cartaoId && forma === 'credito')) {
-    return res.status(400).json({ erro: 'Só compras no crédito com cartão ficam fora da reserva da fatura.' })
-  }
+  const { erro: invalido, dados } = lerFormularioLancamento(req.body || {})
+  if (invalido) return res.status(400).json({ erro: invalido })
 
   try {
     await garantirEsquemaLancamentos()
-
-    if (cartaoId) {
-      const [cartoesEncontrados] = await pool.query(
-        'SELECT bancoId FROM cartoes WHERE id = ? AND usuarioId = ?',
-        [cartaoId, req.usuarioId],
-      )
-      if (cartoesEncontrados.length === 0) {
-        return res.status(400).json({ erro: 'Cartão não encontrado.' })
-      }
-      // A compra fica na conta que paga o cartão (no crédito, ela só sai da conta quando a fatura é paga).
-      bancoId = cartoesEncontrados[0].bancoId
-    }
-
-    const [contas] = await pool.query(
-      'SELECT id FROM bancos WHERE id = ? AND usuarioId = ?',
-      [bancoId, req.usuarioId],
-    )
-    if (contas.length === 0) return res.status(400).json({ erro: 'Conta não encontrada.' })
-
-    const [categorias] = await pool.query(
-      'SELECT id, nome FROM categorias_gasto WHERE id = ? AND usuario_id = ?',
-      [categoriaId, req.usuarioId],
-    )
-    if (categorias.length === 0) return res.status(400).json({ erro: 'Categoria inválida.' })
-
-    const categoria = categorias[0]
-    const comum = { tipo, forma, data, bancoId, cartaoId, foraReservaFatura, reservaId }
-    let partes = [{ ...comum, valor, categoria, descricao }]
-
-    if (valorRepasse !== null) {
-      if (ehTransferencia(categoria.nome)) {
-        return res.status(400).json({ erro: 'Escolha a categoria da sua parte do gasto.' })
-      }
-
-      const categoriaRepasse = await garantirCategoria(pool, req.usuarioId, CATEGORIA_TRANSFERENCIA)
-      const grupoId = crypto.randomUUID()
-      const sufixo = ' (parte de outra pessoa)'
-      partes = [
-        {
-          ...comum,
-          grupoId,
-          categoria,
-          descricao,
-          valor: Math.round((valor - valorRepasse) * 100) / 100,
-        },
-        {
-          ...comum,
-          grupoId,
-          categoria: categoriaRepasse,
-          descricao: `${(descricao || 'Repasse').slice(0, 255 - sufixo.length)}${sufixo}`,
-          valor: valorRepasse,
-        },
-      ]
-    }
+    const { erro: naoEncontrado, partes } = await montarPartes(req.usuarioId, dados)
+    if (naoEncontrado) return res.status(400).json({ erro: naoEncontrado })
 
     const lancamentos = await emTransacao(async (conexao) => {
-      if (reservaId) {
-        // Sai o valor total do gasto, que é o que sai da conta.
-        const [atualizada] = await conexao.query(
-          'UPDATE reservas SET valor = valor - ? WHERE id = ? AND usuarioId = ? AND valor >= ?',
-          [valor, reservaId, req.usuarioId, valor],
-        )
-        if (atualizada.affectedRows === 0) {
-          throw Object.assign(new Error('reserva'), { status: 422 })
-        }
-      }
+      if (dados.reservaId) await tirarDaReserva(conexao, req.usuarioId, dados.reservaId, dados.valor)
 
       const criados = []
       for (const parte of partes) {
@@ -857,11 +754,27 @@ app.post('/lancamentos', exigirLogin, async (req, res) => {
       lancamentos,
     })
   } catch (erro) {
-    if (erro.status === 422) {
-      return res.status(422).json({ erro: 'Saldo insuficiente na reserva ou reserva não encontrada.' })
-    }
-    console.log('erro no lançamento', erro)
-    return res.status(500).json({ erro: 'erro ao inserir lançamento' })
+    responderErroDeLancamento(res, erro, 'Erro ao inserir lançamento.')
+  }
+})
+
+// Edita um gasto ou recebimento. O corpo é o mesmo do POST e substitui tudo.
+// Transferências entre contas usam PUT /transferencias/:id.
+app.put('/lancamentos/:id', exigirLogin, async (req, res) => {
+  const id = lerId(req.params.id)
+  if (!id) return res.status(400).json({ erro: 'ID inválido.' })
+  const { erro: invalido, dados } = lerFormularioLancamento(req.body || {})
+  if (invalido) return res.status(400).json({ erro: invalido })
+
+  try {
+    await garantirEsquemaLancamentos()
+    const { erro: naoEncontrado, partes } = await montarPartes(req.usuarioId, dados)
+    if (naoEncontrado) return res.status(400).json({ erro: naoEncontrado })
+
+    const resultado = await emTransacao((conexao) => editarLancamento(conexao, req.usuarioId, id, partes))
+    res.json({ mensagem: 'Lançamento atualizado', ...resultado })
+  } catch (erro) {
+    responderErroDeLancamento(res, erro, 'Erro ao atualizar lançamento.')
   }
 })
 

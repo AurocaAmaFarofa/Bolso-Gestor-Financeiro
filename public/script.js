@@ -55,6 +55,7 @@ const btnCriarCategoriaGasto = document.querySelector(
 let valorTotalReservado = 0
 let indiceReservaSelecionada = null //INDICE PRA MUDAR VALOR NA RESERVA
 let tipoSelecionado = 'despesa' //TIPO DE LANÇAMENTO
+let edicaoAtual = null //LANÇAMENTO ABERTO PARA EDITAR (null = novo)
 let pagoOuNaoPago = 'naoPago' //MUDAR O ESTADO DO GASTO FIXO
 
 const paginaAtual = window.location.pathname
@@ -480,6 +481,16 @@ function renderizarHistoricoTransacoes(lancamentos = obterHistoricoDaConta()) {
             ${ehReceita ? '+' : '−'} ${moedaBRL.format(Number(lancamento.valor) || 0)}
           </td>
           <td class="transaction-actions">
+            ${
+              lancamento.deInvestimento
+                ? ''
+                : `<button
+              type="button"
+              class="btn-edit"
+              aria-label="Editar transação"
+              onclick="editarLancamento(${Number(lancamento.id)})"
+            >Editar</button>`
+            }
             <button
               type="button"
               class="btn-delete"
@@ -785,6 +796,8 @@ function diminuirOuAumentarMes(AumOuDim) {
 // =============== Função de abrir e fechar Popups ==============
 
 function abrirOuFecharPopup(idPopup, acao, indice) {
+  // "Novo lançamento" e "Fechar" nunca continuam uma edição.
+  if (idPopup === 'popup-modal' && edicaoAtual) limparFormularioLancamento()
   fecharPopups()
   const popupId = document.getElementById(idPopup)
   if (popupId) {
@@ -2399,13 +2412,19 @@ function renderizarGridLancamentos() {
   }
 }
 
+// O lançamento e os que foram criados junto com ele, em ordem de criação.
+function obterGrupoDoLancamento(lancamento) {
+  if (!lancamento?.grupoId) return lancamento ? [lancamento] : []
+  return appData.lancamentos
+    .filter((item) => item.grupoId === lancamento.grupoId)
+    .sort((a, b) => Number(a.id) - Number(b.id))
+}
+
 async function deletarLancamento(id) {
   const alvo = appData.lancamentos.find(
     (lancamento) => Number(lancamento.id) === Number(id),
   )
-  const juntos = alvo?.grupoId
-    ? appData.lancamentos.filter((item) => item.grupoId === alvo.grupoId)
-    : []
+  const juntos = obterGrupoDoLancamento(alvo)
 
   if (juntos.length > 1) {
     const entreContas = juntos.some((item) => item.tipo === 'ganho')
@@ -2488,9 +2507,52 @@ function preencherContasDaTransferencia() {
   }
 }
 
+// Na edição dá para trocar a conta. Com cartão, vale a conta que paga o cartão.
+function atualizarCampoConta() {
+  const select = document.getElementById('account-select')
+  if (!select) return
+  const comCartao =
+    typeof obterCartaoDoFormulario === 'function' &&
+    obterCartaoDoFormulario(tipoSelecionado) !== null
+  const mostrar =
+    edicaoAtual !== null && tipoSelecionado !== 'transferencia' && !comCartao
+  mostrarCampo('account-field', mostrar)
+  if (!mostrar) return
+
+  const anterior = select.value || String(edicaoAtual.principal.bancoId)
+  select.innerHTML = appData.bancos
+    .map(
+      (banco) =>
+        `<option value="${Number(banco.id)}">${escaparHtml(banco.nome)}</option>`,
+    )
+    .join('')
+  select.value = anterior
+}
+
 // Reservas que valem no mês e ainda têm saldo, para o gasto sair de uma delas.
+// Na edição, a reserva original conta com o valor que volta para ela.
 function reservasParaGasto() {
-  return obterReservasAtivasNoMes().filter((reserva) => Number(reserva.valor) > 0)
+  const reservas = obterReservasAtivasNoMes().map((reserva) => ({
+    ...reserva,
+    valor: Number(reserva.valor),
+  }))
+  const originalId = Number(edicaoAtual?.principal.reservaId)
+  if (originalId) {
+    const original = reservas.find((reserva) => Number(reserva.id) === originalId)
+    if (original) {
+      original.valor = Math.round((original.valor + edicaoAtual.total) * 100) / 100
+    } else {
+      // Não aparece neste mês: o saldo não é conhecido, quem confere é o servidor.
+      reservas.push({ id: originalId, nome: 'Reserva original', valor: Infinity })
+    }
+  }
+  return reservas.filter((reserva) => reserva.valor > 0)
+}
+
+function rotuloDaReserva(reserva) {
+  return Number.isFinite(reserva.valor)
+    ? `${reserva.nome} · ${moedaBRL.format(reserva.valor)}`
+    : reserva.nome
 }
 
 function atualizarCampoReserva() {
@@ -2509,7 +2571,7 @@ function atualizarCampoReserva() {
   select.innerHTML = reservasComSaldo
     .map(
       (reserva) =>
-        `<option value="${Number(reserva.id)}">${escaparHtml(reserva.nome)} · ${moedaBRL.format(Number(reserva.valor))}</option>`,
+        `<option value="${Number(reserva.id)}">${escaparHtml(rotuloDaReserva(reserva))}</option>`,
     )
     .join('')
   if (reservasComSaldo.some((reserva) => String(reserva.id) === anterior)) {
@@ -2521,13 +2583,13 @@ function atualizarCampoReserva() {
 function atualizarPreviaReserva() {
   const previa = document.getElementById('from-reserve-preview')
   if (!previa) return
-  const reserva = appData.reservas.find(
+  const reserva = reservasParaGasto().find(
     (item) => String(item.id) === document.getElementById('from-reserve-select')?.value,
   )
   const valor = Number(document.getElementById('valueInput').value)
   if (!reserva) {
     previa.textContent = ''
-  } else if (!(valor > 0)) {
+  } else if (!(valor > 0) || !Number.isFinite(reserva.valor)) {
     previa.textContent = 'O valor do gasto sai desta reserva.'
   } else if (valor > Number(reserva.valor)) {
     previa.textContent = `A reserva só tem ${moedaBRL.format(Number(reserva.valor))}.`
@@ -2573,7 +2635,8 @@ function atualizarFormularioLancamento() {
   mostrarCampo('transfer-from-field', transferindo)
   mostrarCampo('transfer-to-field', transferindo)
   mostrarCampo('category-field', !transferindo)
-  mostrarCampo('btn-nova-categoria', !transferindo)
+  // Criar categoria fecha este formulário, o que perderia a edição.
+  mostrarCampo('btn-nova-categoria', !transferindo && !edicaoAtual)
   mostrarCampo('payment-field', !transferindo)
   mostrarCampo('split-field', podeDividir)
   atualizarCampoReserva()
@@ -2606,9 +2669,24 @@ function atualizarFormularioLancamento() {
       ? 'Opcional'
       : 'Ex: Supermercado do mês'
   }
-  btnAddLancamento.textContent = transferindo
-    ? 'Salvar transferência'
-    : 'Salvar lançamento'
+  btnAddLancamento.textContent = edicaoAtual
+    ? 'Salvar alterações'
+    : transferindo
+      ? 'Salvar transferência'
+      : 'Salvar lançamento'
+  const titulo = document.getElementById('transaction-form-title')
+  if (titulo) {
+    titulo.textContent = !edicaoAtual
+      ? 'Novo lançamento'
+      : transferindo
+        ? 'Editar transferência'
+        : 'Editar lançamento'
+  }
+
+  // Uma transferência não vira gasto nem o contrário.
+  btnGasto.disabled = btnRecebimento.disabled = Boolean(edicaoAtual) && transferindo
+  btnTransferencia.disabled = Boolean(edicaoAtual) && !transferindo
+  atualizarCampoConta()
 
   atualizarPreviaDivisao()
 }
@@ -2657,10 +2735,80 @@ document.getElementById('from-reserve-select')?.addEventListener('change', atual
 
 function lerDataDoFormulario() {
   const inputData = document.getElementById('dateInput').value
+  // Sem trocar o dia, mantém o horário original (e a ordem no histórico).
+  if (edicaoAtual && inputData === dataParaInput(edicaoAtual.principal.data)) {
+    return new Date(Number(edicaoAtual.principal.data))
+  }
   return inputData ? obterDataLancamento(inputData) : new Date()
 }
 
+function dataParaInput(valor) {
+  const data = obterDataLancamento(valor)
+  const dois = (numero) => String(numero).padStart(2, '0')
+  return `${data.getFullYear()}-${dois(data.getMonth() + 1)}-${dois(data.getDate())}`
+}
+
+// Abre o formulário preenchido com um lançamento que já existe.
+function editarLancamento(id) {
+  const alvo = appData.lancamentos.find(
+    (lancamento) => Number(lancamento.id) === Number(id),
+  )
+  if (!alvo) return
+  if (alvo.deInvestimento) {
+    showPopup('Este lançamento veio de um investimento e não pode ser editado aqui.', 3000)
+    return
+  }
+
+  const grupo = obterGrupoDoLancamento(alvo)
+  const saida = grupo.find((item) => item.tipo === 'despesa')
+  const entrada = grupo.find((item) => item.tipo === 'ganho')
+  const entreContas = grupo.length === 2 && Boolean(saida && entrada)
+  // Num gasto dividido, a parte própria é a que não é transferência.
+  const principal = entreContas
+    ? saida
+    : grupo.find((item) => !ehTransferencia(item)) || alvo
+  const repasse = entreContas
+    ? null
+    : grupo.find((item) => item !== principal) || null
+  const total =
+    Math.round((Number(principal.valor) + Number(repasse?.valor || 0)) * 100) / 100
+
+  limparFormularioLancamento()
+  abrirOuFecharPopup('popup-modal', 'abrir')
+
+  edicaoAtual = { id: Number(principal.id), principal, total }
+  document.getElementById('account-select').value = ''
+  document.getElementById('valueInput').value = total
+  document.getElementById('descriptionInput').value = principal.descricao || ''
+  document.getElementById('dateInput').value = dataParaInput(principal.data)
+
+  if (entreContas) {
+    selecionarTipoLancamento('transferencia')
+    document.getElementById('transfer-from').value = String(saida.bancoId)
+    atualizarFormularioLancamento()
+    document.getElementById('transfer-to').value = String(entrada.bancoId)
+    edicaoAtual.destinoId = Number(entrada.bancoId)
+    return
+  }
+
+  document.getElementById('category-select').value = String(principal.categoria_id)
+  document.getElementById('payment-select').value = principal.forma || ''
+  document.getElementById('split-toggle').checked = Boolean(repasse)
+  document.getElementById('split-value').value = repasse ? Number(repasse.valor) : ''
+  document.getElementById('from-reserve-toggle').checked = Boolean(principal.reservaId)
+  selecionarTipoLancamento(principal.tipo)
+  if (principal.reservaId) {
+    document.getElementById('from-reserve-select').value = String(principal.reservaId)
+    atualizarPreviaReserva()
+  }
+  if (typeof selecionarCartaoDoFormulario === 'function') {
+    selecionarCartaoDoFormulario(principal)
+  }
+}
+
 function limparFormularioLancamento() {
+  if (edicaoAtual) document.getElementById('dateInput').value = ''
+  edicaoAtual = null
   document.getElementById('valueInput').value = ''
   document.getElementById('category-select').value = ''
   document.getElementById('descriptionInput').value = ''
@@ -2674,8 +2822,9 @@ function limparFormularioLancamento() {
 }
 
 async function enviarLancamentos(rota, corpo) {
-  const resposta = await fetch(rota, {
-    method: 'POST',
+  const edicao = edicaoAtual
+  const resposta = await fetch(edicao ? `${rota}/${edicao.id}` : rota, {
+    method: edicao ? 'PUT' : 'POST',
     headers: authHeaders(),
     body: JSON.stringify(corpo),
   })
@@ -2692,12 +2841,22 @@ async function enviarLancamentos(rota, corpo) {
     return
   }
 
-  appData.lancamentos.push(...resultado.lancamentos)
+  // Os editados ficam no mesmo lugar da lista; o que é novo entra no fim.
+  const salvos = new Map(resultado.lancamentos.map((item) => [Number(item.id), item]))
+  const removidos = new Set((resultado.removidos || []).map(Number))
+  appData.lancamentos = appData.lancamentos
+    .filter((item) => !removidos.has(Number(item.id)))
+    .map((item) => {
+      const salvo = salvos.get(Number(item.id))
+      salvos.delete(Number(item.id))
+      return salvo || item
+    })
+  appData.lancamentos.push(...salvos.values())
   atualizarTudo()
   abrirOuFecharPopup('popup-modal', 'fechar')
   limparFormularioLancamento()
   showPopup(resultado.mensagem)
-  if (corpo.reservaId) await carregarReservas()
+  if (corpo.reservaId || edicao?.principal.reservaId) await carregarReservas()
 }
 
 async function salvarTransferencia() {
@@ -2714,12 +2873,21 @@ async function salvarTransferencia() {
     return
   }
 
+  // A descrição automática cita as contas: se elas mudaram, é refeita.
+  let descricao = document.getElementById('descriptionInput').value
+  if (edicaoAtual) {
+    const nome = (id) =>
+      appData.bancos.find((banco) => Number(banco.id) === Number(id))?.nome
+    const automatica = `Transferência de ${nome(edicaoAtual.principal.bancoId)} para ${nome(edicaoAtual.destinoId)}`
+    if (descricao === automatica.slice(0, 255)) descricao = ''
+  }
+
   await enviarLancamentos('/transferencias', {
     bancoOrigemId: origem,
     bancoDestinoId: destino,
     valor,
     data: lerDataDoFormulario().getTime(),
-    descricao: document.getElementById('descriptionInput').value,
+    descricao,
   })
 }
 
@@ -2736,7 +2904,11 @@ async function salvarLancamento() {
     descricao: document.getElementById('descriptionInput').value,
     forma: document.getElementById('payment-select').value,
     data: dataLancamentoObj.getTime(),
-    bancoId: Number(appData.bancoAtual),
+    bancoId: Number(
+      edicaoAtual
+        ? document.getElementById('account-select').value || edicaoAtual.principal.bancoId
+        : appData.bancoAtual,
+    ),
     cartaoId:
       typeof obterCartaoDoFormulario === 'function'
         ? obterCartaoDoFormulario(tipoSelecionado)
@@ -2745,7 +2917,7 @@ async function salvarLancamento() {
 
   const reservaId = obterReservaDoFormulario()
   if (reservaId) {
-    const reserva = appData.reservas.find((item) => Number(item.id) === reservaId)
+    const reserva = reservasParaGasto().find((item) => Number(item.id) === reservaId)
     if (reserva && novoLancamento.valor > Number(reserva.valor)) {
       showPopup(`A reserva ${reserva.nome} só tem ${moedaBRL.format(Number(reserva.valor))}.`, 3000)
       return
@@ -2753,7 +2925,18 @@ async function salvarLancamento() {
     novoLancamento.reservaId = reservaId
   }
 
-  if (typeof obterForaReservaFatura === 'function' && obterForaReservaFatura()) {
+  // Com a reserva da fatura desligada o campo some: na edição, mantém a escolha.
+  const original = edicaoAtual?.principal
+  const manterFora =
+    Boolean(original?.fora_reserva_fatura) &&
+    document.getElementById('card-reserve-field')?.hidden &&
+    novoLancamento.forma === 'credito' &&
+    novoLancamento.cartaoId !== null &&
+    novoLancamento.cartaoId === Number(original.cartaoId)
+  if (
+    manterFora ||
+    (typeof obterForaReservaFatura === 'function' && obterForaReservaFatura())
+  ) {
     novoLancamento.foraReservaFatura = true
   }
 
@@ -2792,6 +2975,7 @@ async function salvarLancamento() {
     if (metaEncontrada) {
       const gastosDaCategoria = appData.lancamentos.filter((lancamento) => {
         return (
+          Number(lancamento.id) !== edicaoAtual?.id &&
           obterMesLancamento(lancamento) === mesAnoDoLancamento &&
           lancamento.categoria_id === metaEncontrada.categoria_id &&
           lancamento.tipo === 'despesa'

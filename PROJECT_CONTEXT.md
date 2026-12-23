@@ -70,6 +70,7 @@ placeholder que termina com erro; não há uma suíte de testes configurada no
 │   ├── recuperar-senha.html   # Solicitação de recuperação
 │   ├── alterar-senha.html     # Formulário para definir uma nova senha
 │   └── recuperar-senha.js     # Comportamento das páginas de recuperação
+├── scripts/                   # Backup diário do banco (ver seção 8)
 ├── convites.html              # Administração de convites, fora de `public/`
 ├── estrutura_bolso.sql        # Esquema MySQL e categorias iniciais
 ├── corrigir.sql               # Ajustes pontuais de nomes por IDs específicos
@@ -104,6 +105,15 @@ uma sessão de administrador.
   mesmo `grupoId` e são excluídos juntos; ao excluir uma conta bancária, a ponta
   que está na outra conta permanece. A categoria é criada para contas antigas em
   `GET /categorias`.
+- **Edição de lançamentos:** `PUT /lancamentos/:id` recebe o mesmo corpo do
+  `POST` e substitui tudo, em transação e mantendo os ids. Num gasto dividido,
+  as duas partes são salvas juntas (a segunda é criada ou apagada se a divisão
+  mudar). A reserva recebe o valor antigo de volta e perde o novo; sem saldo,
+  responde 422 e nada muda. `PUT /transferencias/:id` altera as duas pontas.
+  Transferência entre contas não vira gasto nem o contrário (400), e
+  lançamentos criados por investimentos não são editáveis (409; o `GET` os marca
+  com `deInvestimento` e a tela esconde o botão). Criação e edição usam a mesma
+  validação, em `lib/lancamentos.js`.
 - **Metas:** limite de gastos por categoria e mês. O banco impede mais de uma
   meta para a mesma combinação de usuário, categoria e mês.
 - **Bancos/contas:** múltiplas contas, saldo inicial, mês de criação e cor. A
@@ -262,8 +272,8 @@ usuário associado ao JWT.
 
 | Recurso | Rotas |
 | --- | --- |
-| Lançamentos | `GET /lancamentos`, `POST /lancamentos`, `DELETE /lancamentos/:id` |
-| Transferências | `POST /transferencias` |
+| Lançamentos | `GET /lancamentos`, `POST /lancamentos`, `PUT /lancamentos/:id`, `DELETE /lancamentos/:id`, `PATCH /lancamentos/:id/reserva-fatura` |
+| Transferências | `POST /transferencias`, `PUT /transferencias/:id` |
 | Categorias | `GET /categorias`, `POST /categorias`, `DELETE /categorias/:id` |
 | Metas | `GET /metas`, `POST /metas`, `DELETE /metas/:id` |
 | Bancos | `GET /bancos`, `POST /bancos`, `PATCH /bancos/:id`, `DELETE /bancos/:id` |
@@ -315,6 +325,25 @@ espera o healthcheck do banco e mantém os dados MySQL no volume
 `bolso-db-data`. O `Dockerfile` usa Node 22 e instala dependências com `npm ci`;
 o `Dockerfile.mysql` usa MySQL 8.4 e copia `estrutura_bolso.sql` para a pasta de
 inicialização do contêiner.
+
+### Backup
+
+O banco fica no TiDB Cloud Starter, cujo plano gratuito guarda backup por só 1
+dia. Por isso `scripts/instalar-backup.sh` agenda no Mac (`launchd`) uma cópia
+diária às 20h, com novas tentativas às 21h, às 22h e ao ligar o Mac.
+
+- `scripts/backup.sh` decide se há backup a fazer, confere, compacta e compara
+  com o anterior; `scripts/copiar-banco.js` lê o banco com o `mysql2`.
+- Tudo fica em `~/BolsoBackups`, **fora do repositório**: `bolso-*.sql.gz` (todas
+  as versões), `mudancas.log` (criados, alterados e excluídos), `backup.log` e a
+  credencial, só com permissão para o dono. Nada disso pode ir para o Git.
+- Se existir um remoto `bolso-drive` no `rclone`, os `.sql.gz` também são copiados
+  para a pasta `Bolso-Backups` do Google Drive. Os logs nunca são enviados.
+- Rode o instalador de novo se a senha do banco ou os scripts mudarem.
+
+Backup na hora: `~/BolsoBackups/backup.sh --agora`. Para restaurar, use um banco
+**vazio**, porque o arquivo recria as tabelas:
+`gunzip -c bolso-AAAA-MM-DD_HHMMSS.sql.gz | mysql ... nome_do_banco_vazio`.
 
 **Atenção à configuração atual do Compose:** ele define `MYSQL_ROOT_PASSWORD` e
 `MYSQL_DATABASE`, mas não cria explicitamente um usuário MySQL não-root
@@ -385,6 +414,9 @@ reavaliados quando os arquivos correspondentes forem corrigidos:
 6. **Testes automatizados não configurados.** `npm test` ainda retorna erro
    intencional de placeholder; validações de mudanças precisam usar os comandos
    ou verificações apropriados até que a suíte seja criada.
+
+7. **Google Drive do backup.** O envio só começa depois que o dono instalar e
+   autorizar o `rclone` (ver seção 8, "Backup").
 
 Esses pontos são descrições do estado observado, não garantias de que não haja
 outras limitações. Ao corrigir qualquer um deles, atualize esta seção, a matriz

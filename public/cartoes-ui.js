@@ -269,6 +269,7 @@
   function atualizarCampoCartao() {
     preencherCampoCartao()
     atualizarCampoReservaFatura()
+    atualizarCampoConta()
   }
 
   // Forma de pagamento da última vez que a lista foi montada: ao trocar de
@@ -322,6 +323,15 @@
   window.obterCartaoDoFormulario = function obterCartaoDoFormulario(tipo) {
     if (tipo !== 'despesa' || !campoCartao || campoCartao.hidden) return null
     return selectCartao.value ? Number(selectCartao.value) : null
+  }
+
+  // Preenche os campos de cartão com os de um lançamento que vai ser editado.
+  window.selecionarCartaoDoFormulario = function selecionarCartaoDoFormulario(lancamento) {
+    atualizarCampoCartao()
+    if (campoCartao.hidden) return
+    selectCartao.value = lancamento.cartaoId ? String(lancamento.cartaoId) : ''
+    atualizarCampoCartao()
+    if (!campoReservaFatura.hidden) toggleReservaFatura.checked = !foraDaReserva(lancamento)
   }
 
   selectForma?.addEventListener('change', atualizarCampoCartao)

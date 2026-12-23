@@ -4,3 +4,11 @@ node_modules/
 # Dados pessoais da recuperação (não versionar)
 db/recuperacao/02_convite.sql
 db/recuperacao/03_dados.sql
+
+# Backups e logs têm dados pessoais: ficam só no Mac (não versionar)
+BolsoBackups/
+*.sql.gz
+*.log
+my.cnf
+banco.json
+.env.*

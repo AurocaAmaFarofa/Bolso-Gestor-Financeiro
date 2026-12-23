@@ -308,7 +308,7 @@
       <!-------------------Popup De Lançamentos---------------->
       <div class="popup-modal display-none modal-popup" id="popup-modal">
         <div class="container-modal-title">
-          <h1 class="modal-title">Novo lançamento</h1>
+          <h1 class="modal-title" id="transaction-form-title">Novo lançamento</h1>
           <button
             type="button"
             class="close-modal-btn"
@@ -341,6 +341,11 @@
               id="valueInput"
               required
             />
+          </label>
+
+          <label class="popup-container" id="account-field" hidden>
+            <span class="span-popup">Conta</span>
+            <select id="account-select"></select>
           </label>
 
           <label class="popup-container" id="transfer-from-field" hidden>
